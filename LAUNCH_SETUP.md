@@ -4,7 +4,7 @@ The website deploys to the `cariox` Cloudflare Worker. See [hosting setup](./CLO
 
 ## 1. Save leads and deliver email
 
-1. The repository's `wrangler.trial.jsonc` points to the production `cariox-trials` D1 database. Apply `0001_trial_leads.sql` and `0002_preferred_time.sql` in order before deploying the trial Worker. For a separate test environment, copy `wrangler.trial.example.jsonc` to the ignored `wrangler.trial.local.jsonc`, change the Worker name and set the test database name and ID. Apply migrations with `npx wrangler d1 migrations apply LEADS_DB --remote --config wrangler.trial.local.jsonc` from an authenticated Wrangler CLI. Keep D1 access limited to authorized operators. [D1 migrations](https://developers.cloudflare.com/d1/reference/migrations/).
+1. The repository's `wrangler.trial.jsonc` points to the production `cariox-trials` D1 database. Apply `0001_trial_leads.sql`, `0002_preferred_time.sql`, and `0003_trial_followups.sql` in order before deploying the trial Worker. For an existing production database, authenticated `npx wrangler d1 migrations apply LEADS_DB --remote --config wrangler.trial.jsonc` applies only unapplied migrations. The third migration adds a separate retry queue and an insert trigger; it leaves existing leads untouched and creates no retrospective visitor emails. For a separate test environment, copy `wrangler.trial.example.jsonc` to the ignored `wrangler.trial.local.jsonc`, change the Worker name and set the test database name and ID. Apply migrations with `npx wrangler d1 migrations apply LEADS_DB --remote --config wrangler.trial.local.jsonc` from an authenticated Wrangler CLI. Keep D1 access limited to authorized operators. [D1 migrations](https://developers.cloudflare.com/d1/reference/migrations/).
 2. The production `cariox-trial` Worker is deployed from `Nefisauan/cariox` through Cloudflare Workers Builds. Its production branch is `main`, its build command is `npm run typecheck`, and its deploy command is `npm run cf:trial:deploy`. Preview builds are off. The Worker has no public URL and has a ten-minute email retry trigger. The website's `wrangler.jsonc` defines its private `TRIAL_SERVICE` binding. [Cloudflare service bindings](https://developers.cloudflare.com/workers/runtime-apis/bindings/service-bindings/).
 3. Open a gym-owned [Resend account](https://resend.com/). Add a sending domain or subdomain that the gym controls; add the DNS records shown by Resend and wait for verification. Create a key restricted to sending from that verified domain. Pick a sender address on the domain. The recipients can use any valid email domain. [Resend domain verification](https://resend.com/docs/dashboard/domains/introduction).
 4. Generate a unique shared secret with `openssl rand -hex 32`. Keep it in a password manager. Set the trial Worker's secrets in **Settings → Variables and Secrets**, or run `npx wrangler secret put VARIABLE_NAME --config wrangler.trial.jsonc` for each secret. Set the owner-approved notification recipients, separated by commas if there is more than one. Never paste the key or secret into chat or commit it.
@@ -16,6 +16,10 @@ The website deploys to the `cariox` Cloudflare Worker. See [hosting setup](./CLO
    | `RESEND_API_KEY` | Domain-scoped sending key |
    | `TRIAL_FROM_EMAIL` | Plain sender address on the verified domain |
    | `TRIAL_NOTIFY_EMAILS` | One or more distinct owner addresses, comma-separated |
+   | `TRIAL_PRIMARY_NOTIFY_EMAIL` | Public primary business inbox; production config specifies `hello@carioxgym.com`, before additional recipients |
+   | `TRIAL_CONFIRMATION_ENABLED` | Production config enables the approved visitor email; staging/example defaults off |
+   | `TRIAL_CONTACTS_ENABLED` | Production config enables contact sync when its separate key is supplied |
+   | `RESEND_CONTACTS_API_KEY` | Separate private Contacts-capable key; Resend sending-only permission cannot manage contacts |
 
 5. Set `TRIAL_WORKER_SECRET` as a runtime secret on the website Worker with the same value as on the trial Worker. Leave `TRIAL_WORKER_URL` unset on Cloudflare. Keep production closed during testing. In the test environment, use the corresponding test Worker binding and set `TRIAL_LEADS_ENABLED=true` as a runtime setting. If setting the flag in the dashboard, use a secret so subsequent Git deployments retain it. Keep Resend credentials and recipients on the trial Worker only.
 6. Submit a real test lead with permission, choosing more than one interest. Confirm the visitor sees the coordination message, D1 has one row, and the configured recipients receive the details. In Resend, check delivery or bounce status for each recipient; the Worker’s accepted notification ID does not guarantee inbox delivery. Repeat an identical test request with the same idempotency key to check it still has one row and one notification. Turn the production feature flag on and redeploy only after the configured flow is verified.
@@ -29,6 +33,27 @@ FROM trial_leads ORDER BY created_at DESC LIMIT 30;
 ```
 
 To recover a request that never reached an inbox, find its reference in D1 and Resend. Follow up using the saved record; a missing provider ID means the system has not recorded provider acceptance. The Worker retries pending notifications with backoff, up to eight attempts and within 23 hours of the first attempt. After that it leaves the row for manual review to avoid blindly resending beyond [Resend’s idempotency window](https://resend.com/docs/dashboard/emails/idempotency-keys). Keep private lead access and retention under the owners’ control. No public lead-listing endpoint exists.
+
+### Approved signup follow-ups — December 15, 2026
+
+The new implementation adds `hello@carioxgym.com` as the first internal notification recipient while retaining the existing additional owner recipient. The user's personal `neficostas@gmail.com` must remain absent from production recipient secrets. The owner notification replies to the visitor; the new visitor confirmation sends from `CARIOX <hello@carioxgym.com>` and replies to `hello@carioxgym.com`. Its approved subject is **We received your CARIOX free trial request**, and its signature includes **(801) 602-4485**. The approved text and escaped HTML are maintained in `lib/trial/delivery.ts` under `trialConfirmation`; editing this template requires a code release.
+
+Apply migration `0003_trial_followups.sql` before publishing this Worker change. Each new saved lead then has independent confirmation and contact-sync tasks. Each task is claimed atomically and records its own completion, so an unavailable contact API cannot cause a completed visitor email or owner notification to be resent. The visitor email has its own stable Resend idempotency key. Pending tasks retry on the existing ten-minute cron, at most eight attempts within 23 hours of creation; failures remain in private D1 for operator review. Provider acceptance is recorded separately from inbox delivery, which must be checked in Resend.
+
+Contact sync uses [Resend Contacts](https://resend.com/docs/api-reference/contacts/create-contact) and the server-only `RESEND_CONTACTS_API_KEY`. According to [Resend's permission documentation](https://resend.com/docs/api-reference/api-keys/create-api-key), sending-only keys cannot manage contacts; use an owner-approved Contacts-capable key (the documented API currently offers Full Access for this). Keep the existing sending-only key for email. Do not expose either key in the public website, CMS, GitHub source, or browser variables.
+
+The synchronizer creates six string properties if missing: `cariox_full_name`, `cariox_phone`, `cariox_interests`, `cariox_preferred_class`, `cariox_preferred_date`, and `cariox_preferred_time`. Contacts are matched by normalized email and updated on repeat signups. New contacts are saved as unsubscribed from marketing broadcasts; existing subscription settings remain unchanged. This records trial information without enrolling visitors in a marketing campaign. Outbound calls are paced per Worker isolate; account-wide rate limits remain retryable.
+
+Activation verification: confirm the business inbox still receives mail, verify `TRIAL_NOTIFY_EMAILS` retains only the intended additional owner, supply the Contacts key on the private Worker, apply the migration, and release the code through Cloudflare Builds. Submit one clearly labeled test using an approved address, verify both internal recipients, the approved visitor email, and the contact properties in Resend. Check all three independent completion records. No retrospective contact import is included; old D1 leads remain stored as before.
+
+```sql
+SELECT l.event_id, f.kind, f.provider_id, f.attempts,
+       datetime(f.completed_at, 'unixepoch') AS provider_accepted_at
+FROM trial_followups f JOIN trial_leads l USING (submission_key)
+ORDER BY f.created_at DESC LIMIT 30;
+```
+
+Implementation verification before account activation: 67 automated tests passed, including concurrent duplicate requests, primary inbox routing, independent retries on mail/contact failures, complete contact fields, preserving opt-outs, escaped email names, and avoiding historical confirmation emails. Account-backed migration, deployment, and live delivery/contact verification must still be completed before describing these additions as live.
 
 ## 2. Give both owners access to edit the site
 

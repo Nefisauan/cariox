@@ -5,6 +5,11 @@
   "compatibility_date": "2026-11-06",
   "workers_dev": false,
   "preview_urls": false,
+  "vars": {
+    "TRIAL_PRIMARY_NOTIFY_EMAIL": "",
+    "TRIAL_CONFIRMATION_ENABLED": "false",
+    "TRIAL_CONTACTS_ENABLED": "false"
+  },
   "d1_databases": [
     { "binding": "LEADS_DB", "database_name": "cariox-trials", "database_id": "", "migrations_dir": "workers/trial/migrations" }
   ],

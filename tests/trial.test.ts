@@ -4,14 +4,16 @@ import { readFileSync } from 'node:fs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { createTrialGateway, trialGatewayConfig } from '../lib/trial/gateway';
 import { isTrialReceipt } from '../lib/trial/contract';
-import { trialDeliveryConfig } from '../lib/trial/delivery';
+import { trialConfirmation, trialDeliveryConfig } from '../lib/trial/delivery';
+import { trialContactProperties } from '../lib/trial/contacts';
+import type { TrialInput } from '../lib/trial/input';
 import { createTrialWorker, type TrialDatabase, type TrialStatement } from '../workers/trial';
 
 const providerId = '12345678-1234-4123-8123-123456789abc';
 const secret = 'unit-fixture-secret-only-123456789abcdef';
 const from = 'trial@example.com', recipients = ['first@example.com', 'second@example.com'];
 const settings = { url:'https://worker.example/trial', secret };
-const lead = { name: 'Test Visitor', email: 'visitor@example.com', phone: '+1 (555) 123-4567', interests: ['Brazilian Jiu-Jitsu', 'Kids Classes'], website: '' };
+const lead: TrialInput = { name: 'Test Visitor', email: 'visitor@example.com', phone: '+1 (555) 123-4567', interests: ['Brazilian Jiu-Jitsu', 'Kids Classes'], website: '' };
 const request = (body: unknown = lead, origin = 'https://unit.example', key = 'test-submission-key-123') =>
   new Request('https://unit.example/api/trial', { method: 'POST', headers: {
     origin, 'Content-Type': 'application/json', 'Idempotency-Key': key,
@@ -21,6 +23,7 @@ function setup(send: typeof fetch) {
   const sql = new DatabaseSync(':memory:');
   sql.exec(readFileSync(new URL('../workers/trial/migrations/0001_trial_leads.sql', import.meta.url), 'utf8'));
   sql.exec(readFileSync(new URL('../workers/trial/migrations/0002_preferred_time.sql', import.meta.url), 'utf8'));
+  sql.exec(readFileSync(new URL('../workers/trial/migrations/0003_trial_followups.sql', import.meta.url), 'utf8'));
   const database: TrialDatabase = {
     prepare(query) {
       const statement = sql.prepare(query);
@@ -36,7 +39,8 @@ function setup(send: typeof fetch) {
   };
   let now = 1_800_000_000;
   const worker = createTrialWorker({send,now:()=>now});
-  const env = { LEADS_DB:database, TRIAL_WORKER_SECRET:secret, RESEND_API_KEY:'fixture', TRIAL_FROM_EMAIL:from, TRIAL_NOTIFY_EMAILS:recipients.join(',') };
+  const env = { LEADS_DB:database, TRIAL_WORKER_SECRET:secret, RESEND_API_KEY:'fixture', TRIAL_FROM_EMAIL:from, TRIAL_NOTIFY_EMAILS:recipients.join(','),
+    TRIAL_PRIMARY_NOTIFY_EMAIL:'', TRIAL_CONFIRMATION_ENABLED:'false', TRIAL_CONTACTS_ENABLED:'false', RESEND_CONTACTS_API_KEY:'' };
   const jobs: Promise<unknown>[] = [];
   const ctx = { waitUntil: (task:Promise<unknown>) => { jobs.push(task); } };
   const service = { fetch: (request: Request) => worker.fetch(request, env, ctx) };
@@ -60,6 +64,7 @@ test('trial delivery requires configuration and permits one owner recipient', as
   assert.equal(trialDeliveryConfig({RESEND_API_KEY:'fixture',TRIAL_FROM_EMAIL:from,TRIAL_NOTIFY_EMAILS:''}),null);
   assert.equal(trialDeliveryConfig({RESEND_API_KEY:'fixture',TRIAL_FROM_EMAIL:from,TRIAL_NOTIFY_EMAILS:'invalid'}),null);
   assert.deepEqual(trialDeliveryConfig({RESEND_API_KEY:'fixture',TRIAL_FROM_EMAIL:from,TRIAL_NOTIFY_EMAILS:recipients[0]})?.recipients,[recipients[0]]);
+  assert.deepEqual(trialDeliveryConfig({RESEND_API_KEY:'fixture',TRIAL_FROM_EMAIL:from,TRIAL_PRIMARY_NOTIFY_EMAIL:'hello@carioxgym.com',TRIAL_NOTIFY_EMAILS:''})?.recipients,['hello@carioxgym.com']);
   assert.equal(trialDeliveryConfig({RESEND_API_KEY:'fixture',TRIAL_FROM_EMAIL:from,TRIAL_NOTIFY_EMAILS:'owner@example.com,OWNER@example.com'}),null);
   const gateway = createTrialGateway({config:()=>null,send:async()=>assert.fail('Unconfigured gateway called a provider')});
   const response = await gateway(request());
@@ -173,4 +178,140 @@ test('D1-backed throttle limits new leads across requests but permits an idempot
     await app.drain();
     assert.equal(app.sql.prepare('SELECT count(*) AS count FROM trial_leads').get()?.count,7);
   } finally { app.sql.close(); }
+});
+
+test('business notification, approved visitor confirmation, and full contact save each run once for concurrent submissions', async () => {
+  const messages: Record<string, any>[] = [];
+  const properties: string[] = [];
+  const contacts: Record<string, any>[] = [];
+  const preferredTime = {date:'2027-02-12',className:'Jiu-Jitsu · No-Gi',time:'7:00 PM'};
+  const app = setup(async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    if (path === '/emails') {
+      messages.push({...body,key:new Headers(init?.headers).get('Idempotency-Key')});
+      return Response.json({id:providerId});
+    }
+    assert.equal(new Headers(init?.headers).get('Authorization'),'Bearer contacts-fixture');
+    if (path === '/contact-properties' && init?.method === 'GET') return Response.json({data:[],has_more:false});
+    if (path === '/contact-properties') {properties.push(body.key); return Response.json({id:providerId});}
+    if (path.startsWith('/contacts/') && init?.method === 'GET') return Response.json({message:'Not found'},{status:404});
+    assert.equal(path,'/contacts');
+    contacts.push(body);
+    return Response.json({id:providerId});
+  });
+  Object.assign(app.env,{TRIAL_FROM_EMAIL:'hello@carioxgym.com',TRIAL_PRIMARY_NOTIFY_EMAIL:'hello@carioxgym.com',
+    TRIAL_NOTIFY_EMAILS:'evan@griffinsquare.com,HELLO@carioxgym.com',TRIAL_CONFIRMATION_ENABLED:'true',
+    TRIAL_CONTACTS_ENABLED:'true',RESEND_CONTACTS_API_KEY:'contacts-fixture'});
+  try {
+    const responses = await Promise.all([app.gateway(request({...lead,preferredTime})),app.gateway(request({...lead,preferredTime}))]);
+    assert.deepEqual(responses.map(response=>response.status),[201,201]);
+    await app.drain();
+    assert.equal(messages.length,2);
+    assert.deepEqual(messages[0].to,['hello@carioxgym.com','evan@griffinsquare.com']);
+    assert.equal(messages[0].from,'hello@carioxgym.com');
+    assert.deepEqual(messages[1].to,[lead.email]);
+    assert.equal(messages[1].from,'CARIOX <hello@carioxgym.com>');
+    assert.equal(messages[1].reply_to,'hello@carioxgym.com');
+    assert.equal(messages[1].subject,'We received your CARIOX free trial request');
+    assert.ok(messages[1].text.startsWith('Hi Test,'));
+    assert.ok(messages[1].text.includes('someone from our team will contact you to coordinate your first class'));
+    assert.ok(messages[1].text.includes('hello@carioxgym.com\n(801) 602-4485'));
+    assert.notEqual(messages[0].key,messages[1].key);
+    assert.deepEqual(properties,[...trialContactProperties]);
+    assert.equal(contacts.length,1);
+    assert.equal(contacts[0].email,lead.email);
+    assert.equal(contacts[0].first_name,'Test');
+    assert.equal(contacts[0].last_name,'Visitor');
+    assert.equal(contacts[0].properties.cariox_phone,lead.phone);
+    assert.equal(contacts[0].properties.cariox_interests,lead.interests.join(', '));
+    assert.equal(contacts[0].properties.cariox_preferred_date,preferredTime.date);
+    assert.equal(contacts[0].unsubscribed,true);
+    assert.equal(app.sql.prepare('SELECT count(*) AS count FROM trial_followups WHERE completed_at IS NOT NULL').get()?.count,2);
+    app.advance(600); await app.worker.scheduled(null,app.env);
+    assert.equal(messages.length,2); assert.equal(contacts.length,1);
+  } finally {app.sql.close();}
+});
+
+test('confirmation failures retry independently without repeating owner mail or contact saves', async () => {
+  const confirmationKeys:string[]=[];
+  let ownerMessages=0, contactUpdates=0;
+  const app = setup(async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    if (path === '/emails') {
+      if (body.subject === 'New CARIOX free trial request') {ownerMessages++; return Response.json({id:providerId});}
+      confirmationKeys.push(new Headers(init?.headers).get('Idempotency-Key')!);
+      return confirmationKeys.length === 1 ? Response.json({},{status:429}) : Response.json({id:providerId});
+    }
+    if (path === '/contact-properties') return Response.json({data:trialContactProperties.map(key=>({key,type:'string'})),has_more:false});
+    if (init?.method === 'GET') return Response.json({id:providerId,unsubscribed:true});
+    assert.equal(init?.method,'PATCH');
+    assert.ok(!('unsubscribed' in body));
+    assert.ok(!('topics' in body));
+    contactUpdates++; return Response.json({id:providerId});
+  });
+  Object.assign(app.env,{TRIAL_CONFIRMATION_ENABLED:'true',TRIAL_CONTACTS_ENABLED:'true',RESEND_CONTACTS_API_KEY:'contacts-fixture'});
+  try {
+    assert.equal((await app.gateway(request())).status,201); await app.drain();
+    assert.equal(app.sql.prepare("SELECT completed_at FROM trial_followups WHERE kind = 'confirmation'").get()?.completed_at,null);
+    assert.equal(contactUpdates,1); assert.equal(ownerMessages,1);
+    app.advance(600); await app.worker.scheduled(null,app.env);
+    assert.equal(contactUpdates,1); assert.equal(ownerMessages,1);
+    assert.equal(confirmationKeys.length,2); assert.equal(confirmationKeys[0],confirmationKeys[1]);
+    assert.equal(app.sql.prepare('SELECT count(*) AS count FROM trial_followups WHERE completed_at IS NOT NULL').get()?.count,2);
+  } finally {app.sql.close();}
+});
+
+test('owner-mail and contact provider outages preserve tasks while confirmation succeeds only once', async () => {
+  let ownerAttempts=0, confirmations=0, propertyAttempts=0;
+  const app = setup(async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    if (path === '/emails') {
+      if (body.subject === 'New CARIOX free trial request') {
+        ownerAttempts++;
+        return ownerAttempts === 1 ? Response.json({},{status:503}) : Response.json({id:providerId});
+      }
+      confirmations++; return Response.json({id:providerId});
+    }
+    if (path === '/contact-properties') {
+      propertyAttempts++;
+      return propertyAttempts === 1 ? Response.json({},{status:403}) : Response.json({data:trialContactProperties.map(key=>({key,type:'string'})),has_more:false});
+    }
+    if (init?.method === 'GET') return Response.json({id:providerId});
+    return Response.json({id:providerId});
+  });
+  Object.assign(app.env,{TRIAL_CONFIRMATION_ENABLED:'true',TRIAL_CONTACTS_ENABLED:'true',RESEND_CONTACTS_API_KEY:'contacts-fixture'});
+  try {
+    assert.equal((await app.gateway(request())).status,201); await app.drain();
+    assert.equal(confirmations,1);
+    assert.equal(app.sql.prepare("SELECT completed_at FROM trial_followups WHERE kind = 'contact'").get()?.completed_at,null);
+    app.advance(600); await app.worker.scheduled(null,app.env);
+    assert.equal(confirmations,1); assert.equal(ownerAttempts,2); assert.equal(propertyAttempts,2);
+    assert.equal(app.sql.prepare('SELECT count(*) AS count FROM trial_followups WHERE completed_at IS NOT NULL').get()?.count,2);
+  } finally {app.sql.close();}
+});
+
+test('confirmation HTML escapes visitor names and never claims a confirmed class reservation', () => {
+  const message = trialConfirmation({...lead,name:'<img/onerror=alert(1)> Visitor'});
+  assert.ok(message.html.includes('&lt;img/onerror=alert(1)&gt;'));
+  assert.ok(!message.html.includes('<img/onerror'));
+  assert.ok(message.text.includes('we’ll confirm availability when we reach out.'));
+  assert.ok(!message.text.includes('reservation is confirmed'));
+  assert.ok(message.html.includes('href="mailto:hello@carioxgym.com"'));
+  assert.ok(message.html.includes('href="tel:+18016024485"'));
+});
+
+test('migration leaves existing visitors untouched and atomically queues follow-ups for new leads', () => {
+  const sql = new DatabaseSync(':memory:');
+  try {
+    for (const file of ['0001_trial_leads.sql','0002_preferred_time.sql']) sql.exec(readFileSync(new URL(`../workers/trial/migrations/${file}`,import.meta.url),'utf8'));
+    const insert = () => sql.prepare('INSERT INTO trial_leads(submission_key,event_id,name,email,phone,interests,created_at) VALUES (?,?,?,?,?,?,?)');
+    insert().run('old-key','old-event',lead.name,lead.email,lead.phone,JSON.stringify(lead.interests),1_800_000_000);
+    sql.exec(readFileSync(new URL('../workers/trial/migrations/0003_trial_followups.sql',import.meta.url),'utf8'));
+    assert.equal(sql.prepare('SELECT count(*) AS count FROM trial_followups').get()?.count,0);
+    insert().run('new-key','new-event',lead.name,lead.email,lead.phone,JSON.stringify(lead.interests),1_800_000_000);
+    assert.equal(sql.prepare('SELECT count(*) AS count FROM trial_followups WHERE submission_key = ?').get('new-key')?.count,2);
+  } finally {sql.close();}
 });
