@@ -8,6 +8,8 @@ Prepared: November 6, 2026
 
 See [LAUNCH_SETUP.md](./LAUNCH_SETUP.md) for the current trial form, private Worker/D1 lead storage, Resend notification retries, Sanity starter import, and GTM or direct conversions. The remaining sections describe earlier readiness work.
 
+**December 15, 2026:** Signup notifications now prioritize **hello@carioxgym.com** alongside Evan. Visitors receive the owner-approved confirmation from the business address, with business reply-to and **(801) 602-4485**. Each new signup also creates or updates a Resend Audience contact with its contact details, interests, and preferred class. All three actions were verified using a labeled production test and an idempotent replay; failed actions retry independently. The separate Contacts key is encrypted on the private Worker. The database migration and both Cloudflare production builds succeeded, and 67 tests plus TypeScript checks passed. [Activation evidence and review scope](./LAUNCH_SETUP.md#approved-signup-follow-ups--december-15-2026) document the exact results and remaining demonstration features.
+
 ## Earlier release status
 
 The client subsequently authorized Vercel production deployment on November 6, 2026. Commit `497d132` was deployed successfully to https://cariox-smoky.vercel.app through `main`, with the instructor portrait, ten competition results, and no emoji decorations verified over HTTPS. The next authorized update replaces the sample week with the supplied 43-session timetable and corrected Gi/No-Gi rules; see [schedule provenance](./docs/schedule-content.md). Registration and the booking calendar remain demos. No Cloudflare migration, CMS connection, Meta activation, account creation, paid subscription, or DNS change is authorized by this content release.
