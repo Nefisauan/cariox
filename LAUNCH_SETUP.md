@@ -98,6 +98,10 @@ Choose **GTM** (recommended for owner-managed tags) **or direct tags**. Both mod
 
 **December 7 installation verification:** Cloudflare deployed commit `db91d99` as website version `d52959af` with a successful remote build. Live browser checks showed no GTM script before consent or after choosing Essential only; accepting inserted one `GTM-MMKWPLDH` script in `HEAD`, and accepting again retained exactly one copy. The trial dialog and date/class-time controls remained usable. All 62 automated tests and TypeScript checks passed; conversion validation, consent, and duplicate-event behavior are covered by tests. No new live trial or notification email was submitted for this installation. The container was publicly published but empty; account-level tag setup, Preview/Tag Assistant, and actual downstream conversion delivery remain for the owner once the intended tags are configured.
 
+### Free analytics activation — December 15, 2026
+
+Resend now shows the sending domain and `links.carioxgym.com` tracking domain as Verified, with open/click tracking enabled. The new CNAME points to `links2.resend-dns.com`; existing mail and website records were preserved. Public DNS and HTTPS certificate verification passed. Cloudflare's existing automatic Web Analytics installation has populated traffic/performance reports. No paid plan or duplicate website tracker was added. Email metrics apply to future messages, and no human open/click event was simulated. The published GTM container was rechecked and still contains zero tags; downstream advertising attribution awaits owner configuration. See the [owner analytics guide](./docs/analytics-owner-guide.md) for dashboard links and exact remaining steps.
+
 ## Hosting and expected cost
 
 - **Website hosting:** Cloudflare Workers Builds runs from GitHub. Vercel automatic deployments are disabled; no paid plan or subscription change was made.
